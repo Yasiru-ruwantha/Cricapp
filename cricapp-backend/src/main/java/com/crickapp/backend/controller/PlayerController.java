@@ -1,58 +1,102 @@
 package com.crickapp.backend.controller;
 
+import com.crickapp.backend.config.TeamSecurity;
+import com.crickapp.backend.dto.CreatePlayerRequest;
+import com.crickapp.backend.dto.PlayerResponse;
+import com.crickapp.backend.exception.ResourceNotFoundException;
 import com.crickapp.backend.model.Player;
+import com.crickapp.backend.model.PlayerRole;
 import com.crickapp.backend.model.Team;
 import com.crickapp.backend.repository.PlayerRepository;
 import com.crickapp.backend.repository.TeamRepository;
-import org.springframework.beans.factory.annotation.Autowired;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
 @RestController
-@RequestMapping("/api")
-@CrossOrigin(origins = "*")
+@RequestMapping("/api/players")
+@Tag(name = "Player Management", description = "Endpoints to search, fetch, and create players")
 public class PlayerController {
 
-    @Autowired
-    private PlayerRepository playerRepository;
+    private final PlayerRepository playerRepository;
+    private final TeamRepository teamRepository;
+    private final TeamSecurity teamSecurity;
 
-    @Autowired
-    private TeamRepository teamRepository;
-
-    @GetMapping("/players")
-    public List<Player> getAllPlayers() {
-        return playerRepository.findAll();
+    public PlayerController(PlayerRepository playerRepository,
+                            TeamRepository teamRepository,
+                            TeamSecurity teamSecurity) {
+        this.playerRepository = playerRepository;
+        this.teamRepository = teamRepository;
+        this.teamSecurity = teamSecurity;
     }
 
-    @PostMapping("/players")
-    public Player createPlayer(@RequestBody Player player) {
-        return playerRepository.save(player);
+    @GetMapping
+    @Operation(summary = "Search players with filter for unassigned players")
+    public ResponseEntity<List<PlayerResponse>> getPlayers(
+            @RequestParam(value = "search", required = false) String search,
+            @RequestParam(value = "unassigned", required = false, defaultValue = "false") boolean unassigned
+    ) {
+        List<Player> players;
+        boolean hasSearch = StringUtils.hasText(search);
+
+        if (unassigned) {
+            if (hasSearch) {
+                players = playerRepository.findByTeamIsNullAndNameContainingIgnoreCaseOrderByNameAsc(search.trim());
+            } else {
+                players = playerRepository.findByTeamIsNullOrderByNameAsc();
+            }
+        } else {
+            if (hasSearch) {
+                players = playerRepository.findByNameContainingIgnoreCaseOrderByNameAsc(search.trim());
+            } else {
+                players = playerRepository.findAllByOrderByNameAsc();
+            }
+        }
+
+        List<PlayerResponse> response = players.stream()
+                .map(p -> new PlayerResponse(p.getId(), p.getName(), p.getRole(), p.getAge()))
+                .toList();
+
+        return ResponseEntity.ok(response);
     }
 
-    @PostMapping("/teams/{teamId}/players")
-    public Player addPlayerToTeam(@PathVariable Long teamId, @RequestBody Player playerRequest) {
-        // If the player already has an ID, they exist in the DB. Otherwise, it's a new player.
-        Team team = teamRepository.findById(teamId)
-                .orElseThrow(() -> new RuntimeException("Team not found"));
-        
-        team.getPlayers().add(playerRequest);
-        teamRepository.save(team);
-        
-        return team.getPlayers().get(team.getPlayers().size() - 1);
-    }
+    @PostMapping
+    @PreAuthorize("hasAnyRole('ADMIN', 'ORGANIZER')")
+    @Operation(summary = "Create a new player and optionally assign to a team")
+    public ResponseEntity<PlayerResponse> createPlayer(@Valid @RequestBody CreatePlayerRequest request) {
+        Team team = null;
+        if (request.teamId() != null) {
+            team = teamRepository.findById(request.teamId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Team not found with id: " + request.teamId()));
 
-    @PutMapping("/teams/{teamId}/players/{playerId}")
-    public Player assignExistingPlayerToTeam(@PathVariable Long teamId, @PathVariable Long playerId) {
-        Team team = teamRepository.findById(teamId)
-                .orElseThrow(() -> new RuntimeException("Team not found"));
-        
-        Player player = playerRepository.findById(playerId)
-                .orElseThrow(() -> new RuntimeException("Player not found"));
-        
-        team.getPlayers().add(player);
-        teamRepository.save(team);
-        
-        return player;
+            Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+            if (!teamSecurity.isOwnerOrAdmin(request.teamId(), authentication)) {
+                throw new AccessDeniedException("You do not have permission to assign players to this team. Only the team creator or an admin can manage team members.");
+            }
+        }
+
+        Player player = Player.builder()
+                .name(request.name().trim())
+                .role(request.role() != null ? request.role() : PlayerRole.ALL_ROUNDER)
+                .age(request.age() != null ? request.age() : 25)
+                .team(team)
+                .totalRuns(0)
+                .totalWickets(0)
+                .matches(0)
+                .build();
+
+        Player saved = playerRepository.save(player);
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(new PlayerResponse(saved.getId(), saved.getName(), saved.getRole(), saved.getAge()));
     }
 }
